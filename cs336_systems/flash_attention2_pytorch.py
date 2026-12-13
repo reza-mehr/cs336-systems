@@ -84,6 +84,63 @@ def flash_attn_forward(Q, K, V, is_causal, Bq, Bk):
     return O, L
 
 
+def flash_attn_backward(Q, O, dO, K, V, L):
+    '''
+    Function to implement the backward pass of FlashAttention-2.
+    Unlike tiled implementation in flash_attn_backward_tiled(), this version materializes the (B, Nq, Nk) tensors S, P, dP, dS.
+
+    Parameters
+    ----------
+    Q (B, Nq, d): tensor
+        Query.
+    O (B, Nq, d): tensor
+        Attention with the same precision as input tensors.
+    dO (B, Nq, d): tensor
+        Upstream derivative for attention tensor 'O'.
+    K (B, Nk, d): tensor
+        Key.
+    V (B, Nk, d): tensor
+        Value.
+    L (B, Nq): tensor
+        Log-sum-exp values for softmax rows with float32 precision.
+
+    Returns
+    -------
+    dQ (B, Nq, d): tensor
+        Query derivative with the same precision as input tensors.
+    dK (B, Nk, d): tensor
+        Key derivative with the same precision as input tensors.
+    dV (B, Nk, d): tensor
+        Value derivative with the same precision as input tensors.
+
+    '''
+    # Initialization:
+    dtype = Q.dtype
+    d = Q.shape[-1]
+    Q, O, dO = Q.to(torch.float32), O.to(torch.float32), dO.to(torch.float32)
+    K, V, L = K.to(torch.float32), V.to(torch.float32), L.to(torch.float32)
+
+    D = torch.sum(O * dO, dim=-1)                   # sum((B, Nq, d) * (B, Nq, d), dim=-1) -> (B, Nq)
+
+    # Equations 13-19:
+    S = Q @ K.transpose(-2, -1) / d**0.5            # (B, Nq, d) @ (B, d, Nk) -> (B, Nq, Nk)
+    P = torch.exp(S - L[..., None])                 # (B, Nq, Nk) - (B, Nq, .) -> (B, Nq, Nk)
+    dV = P.transpose(-2, -1) @ dO                   # (B, Nk, Nq) @ (B, Nq, d) -> (B, Nk, d)
+    dP = dO @ V.transpose(-2, -1)                   # (B, Nq, d) @ (B, d, Nk) -> (B, Nq, Nk)
+    dS = P * (dP - D[..., None])                    # (B, Nq, Nk) - (B, Nq, .) -> (B, Nq, Nk)
+    dQ = dS @ K / d**0.5                            # (B, Nq, Nk) @ (B, Nk, d) -> (B, Nq, d)
+    dK = dS.transpose(-2, -1) @ Q / d**0.5          # (B, Nk, Nq) @ (B, Nq, d) -> (B, Nk, d)
+
+    # Cast the derivatives back to the input data type:
+    dQ, dK, dV = dQ.to(dtype), dK.to(dtype), dV.to(dtype)
+
+    return dQ, dK, dV
+
+
+# Compile the backward function at module level:
+flash_attn_backward_compiled = torch.compile(flash_attn_backward)
+
+
 def flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk):
     '''
     Function to implement the backward pass of FlashAttention-2 using tiling.
@@ -176,6 +233,10 @@ def flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk):
 #%% Autograd function:
 
 class FlashAttention2(torch.autograd.Function):
+    '''Class to implement autograd function for FlashAttention2.'''
+
+    tiled_backward = False              # call flash_attn_backward_tiled() if True
+
     @staticmethod
     def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16):
         O, L = flash_attn_forward(Q, K, V, is_causal, Bq, Bk)
@@ -186,8 +247,11 @@ class FlashAttention2(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dO):
         L, Q, K, V, O = ctx.saved_tensors
-        Bq, Bk = ctx.Bq, ctx.Bk
-        dQ, dK, dV = flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk)
+        if FlashAttention2.tiled_backward:
+            Bq, Bk = ctx.Bq, ctx.Bk
+            dQ, dK, dV = flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk)
+        else:
+            dQ, dK, dV = flash_attn_backward_compiled(Q, O, dO, K, V, L)
         return dQ, dK, dV, *[None]*3        # return None for non-tensor inputs in forward
 
 #%% Main call:
