@@ -6,15 +6,11 @@ This file contains the PyTorch implementation of Flash Attention 2 algorithm.
 
 import torch
 
-#%% Global variables:
-
-DEVICE = 'cuda' if torch.cuda.is_available() else 'mps' if torch.mps.is_available() else 'cpu'
-
 #%% Utility functions:
 
 def flash_attn_forward(Q, K, V, is_causal, Bq, Bk):
     '''
-    Function to compute the forward pass of attention using tiling.
+    Function to compute the forward pass of FlashAttention-2 using tiling.
 
     Parameters
     ----------
@@ -34,9 +30,9 @@ def flash_attn_forward(Q, K, V, is_causal, Bq, Bk):
     Returns
     -------
     O (B, Nq, d): tensor
-        Attention.
+        Attention with the same precision as input tensors.
     L (B, Nq): tensor
-        Log-sum-exp values for softmax rows.
+        Log-sum-exp values for softmax rows with float32 precision.
 
     Raises
     ------
@@ -82,11 +78,100 @@ def flash_attn_forward(Q, K, V, is_causal, Bq, Bk):
         L.append( mi + torch.log( li ) )                        # (B, Bq)
 
     # Stack the tiles to form the full values:
-    O = torch.cat(O, dim=-2).to(dtype)                          # cast 'O' to input dtype
-    L = torch.cat(L, dim=-1)                                    # keep 'L' in float32 for higher precision
+    O = torch.cat(O, dim=-2).to(dtype)                          # (B, Nq, d) - cast 'O' to input dtype
+    L = torch.cat(L, dim=-1)                                    # (B, Nq) - float32 for higher precision
 
     return O, L
 
+
+def flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk):
+    '''
+    Function to implement the backward pass of FlashAttention-2 using tiling.
+
+    Parameters
+    ----------
+    Q (B, Nq, d): tensor
+        Query.
+    O (B, Nq, d): tensor
+        Attention with the same precision as input tensors.
+    dO (B, Nq, d): tensor
+        Upstream derivative for attention tensor 'O'.
+    K (B, Nk, d): tensor
+        Key.
+    V (B, Nk, d): tensor
+        Value.
+    L (B, Nq): tensor
+        Log-sum-exp values for softmax rows with float32 precision.
+    Bq: int
+        Number of rows in query tiles.
+    Bk: int
+        Number of rows in key and value tiles.
+
+    Returns
+    -------
+    dQ (B, Nq, d): tensor
+        Query derivative with the same precision as input tensors.
+    dK (B, Nk, d): tensor
+        Key derivative with the same precision as input tensors.
+    dV (B, Nk, d): tensor
+        Value derivative with the same precision as input tensors.
+
+    '''
+    # Initialization:
+    device, dtype = Q.device, Q.dtype
+    B, Nq, d = Q.shape
+    Nk = K.shape[-2]
+    dQ, dK, dV = [], [], []
+
+    # Number of tiles:
+    Tq, Tk = Nq // Bq, Nk // Bk
+
+    D = torch.sum(O * dO.to(torch.float32), dim=-1)             # sum((B, Nq, d) * (B, Nq, d), dim=-1) -> (B, Nq)
+
+    # Loop over row tiles of key and value matrices:
+    for j in range(Tk):
+        Kj = K[..., j*Bk:(j+1)*Bk, :].to(torch.float32)         # (B, Bk, d)
+        Vj = V[..., j*Bk:(j+1)*Bk, :].to(torch.float32)         # (B, Bk, d)
+        dKj = torch.zeros((B, Bk, d), device=device)
+        dVj = torch.zeros((B, Bk, d), device=device)
+
+        # Loop over row tiles of query matrix:
+        for i in range(Tq):
+            Qi = Q[..., i*Bq:(i+1)*Bq, :].to(torch.float32)     # (B, Bq, d)
+            dOi = dO[..., i*Bq:(i+1)*Bq, :].to(torch.float32)   # (B, Bq, d)
+            Li = L[..., i*Bq:(i+1)*Bq]                          # (B, Bq)
+            Di = D[..., i*Bq:(i+1)*Bq]                          # (B, Bq)
+            Sij = Qi @ Kj.transpose(-2, -1) / d**0.5            # (B, Bq, Bk)
+            Pij = torch.exp( Sij - Li[..., None] )              # (B, Bq, Bk)
+            dVj = dVj + Pij.transpose(-2, -1) @ dOi             # (B, Bk, Bq) @ (B, Bq, d) -> (B, Bk, d)
+            dPij = dOi @ Vj.transpose(-2, -1)                   # (B, Bq, d) @ (B, d, Bk) -> (B, Bq, Bk)
+            dSij = Pij * (dPij - Di[..., None])                 # (B, Bq, Bk)
+            dKj = dKj + dSij.transpose(-2, -1) @ Qi / d**0.5    # (B, Bk, Bq) @ (B, Bq, d) -> (B, Bk, d)
+        dK.append(dKj); dV.append(dVj)                          # Tk * (B, Bk, d)
+    dK = torch.cat(dK, dim=-2).to(dtype)                        # (B, Nk, d)
+    dV = torch.cat(dV, dim=-2).to(dtype)                        # (B, Nk, d)
+
+    # Loop over row tiles of query matrix:
+    for i in range(Tq):
+        Qi = Q[..., i*Bq:(i+1)*Bq, :].to(torch.float32)         # (B, Bq, d)
+        dOi = dO[..., i*Bq:(i+1)*Bq, :].to(torch.float32)       # (B, Bq, d)
+        Li = L[..., i*Bq:(i+1)*Bq]                              # (B, Bq)
+        Di = D[..., i*Bq:(i+1)*Bq]                              # (B, Bq)
+        dQi = torch.zeros((B, Bq, d), device=device)
+
+        # Loop over row tiles of key and value matrices:
+        for j in range(Tk):
+            Kj = K[..., j*Bk:(j+1)*Bk, :].to(torch.float32)     # (B, Bk, d)
+            Vj = V[..., j*Bk:(j+1)*Bk, :].to(torch.float32)     # (B, Bk, d)
+            Sij = Qi @ Kj.transpose(-2, -1) / d**0.5            # (B, Bq, Bk)
+            Pij = torch.exp( Sij - Li[..., None] )              # (B, Bq, Bk)
+            dPij = dOi @ Vj.transpose(-2, -1)                   # (B, Bq, d) @ (B, d, Bk) -> (B, Bq, Bk)
+            dSij = Pij * (dPij - Di[..., None])                 # (B, Bq, Bk)
+            dQi = dQi + dSij @ Kj / d**0.5                      # (B, Bq, Bk) @ (B, Bk, d) -> (B, Bq, d)
+        dQ.append(dQi)                                          # Tq * (B, Bq, d)
+    dQ = torch.cat(dQ, dim=-2).to(dtype)                        # (B, Nq, d)
+
+    return dQ, dK, dV
 
 #%% Autograd function:
 
@@ -95,12 +180,15 @@ class FlashAttention2(torch.autograd.Function):
     def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16):
         O, L = flash_attn_forward(Q, K, V, is_causal, Bq, Bk)
         ctx.save_for_backward(L, Q, K, V, O)
+        ctx.Bq, ctx.Bk = Bq, Bk
         return O
 
     @staticmethod
-    def backward(ctx):
-        raise NotImplementedError
-
+    def backward(ctx, dO):
+        L, Q, K, V, O = ctx.saved_tensors
+        Bq, Bk = ctx.Bq, ctx.Bk
+        dQ, dK, dV = flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk)
+        return dQ, dK, dV, *[None]*3        # return None for non-tensor inputs in forward
 
 #%% Main call:
 
