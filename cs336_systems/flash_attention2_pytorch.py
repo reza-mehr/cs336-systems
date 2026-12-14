@@ -38,6 +38,8 @@ def flash_attn_forward(Q, K, V, is_causal, Bq, Bk):
     ------
     ValueError
         If Nq or Nk are not divisible by Bq or Bk, respectively.
+    NotImplementedError
+        If causal attention is requested.
 
     '''
     # Initialization:
@@ -232,7 +234,7 @@ def flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk):
 
 #%% Autograd function:
 
-class FlashAttention2(torch.autograd.Function):
+class FlashAttention2Torch(torch.autograd.Function):
     '''Class to implement autograd function for FlashAttention2.'''
 
     tiled_backward = False              # call flash_attn_backward_tiled() if True
@@ -247,7 +249,7 @@ class FlashAttention2(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dO):
         L, Q, K, V, O = ctx.saved_tensors
-        if FlashAttention2.tiled_backward:
+        if FlashAttention2Torch.tiled_backward:
             Bq, Bk = ctx.Bq, ctx.Bk
             dQ, dK, dV = flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk)
         else:
@@ -264,7 +266,7 @@ if __name__ == '__main__':
     K = torch.randn((batch_size, Nk, d), requires_grad=True)
     V = torch.randn((batch_size, Nk, d), requires_grad=True)
 
-    flash_attn = FlashAttention2.apply
+    flash_attn = FlashAttention2Torch.apply
     O = flash_attn(Q, K, V, False, Bq, Bk)
 
     O_direct = torch.softmax(Q @ K.transpose(-2,-1) / d**0.5, dim=-1) @ V
