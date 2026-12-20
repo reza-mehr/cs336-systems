@@ -127,8 +127,12 @@ def flash_fwd_kernel(
     li = tl.zeros((Q_TILE_SIZE,), dtype=tl.float32)
     mi = tl.full((Q_TILE_SIZE,), float('-inf'), dtype=tl.float32)
 
+    # Exclude contributions from top right tiles to attention scores for causal attention:
+    jmax = tl.cdiv(N_KEYS, K_TILE_SIZE)       # Tk
+    if is_causal: jmax = tl.minimum( jmax, tl.cdiv( (query_tile_index + 1) * Q_TILE_SIZE, K_TILE_SIZE ) )
+
     # Loop over key/value tiles:
-    for j in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
+    for j in range(jmax):
         # Load current key/value tiles:
         Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option='zero')
         Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option='zero')
