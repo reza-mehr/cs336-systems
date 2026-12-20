@@ -24,11 +24,12 @@ def flash_fwd_kernel(
     D: tl.constexpr,                # head dimension
     Q_TILE_SIZE: tl.constexpr,      # Bq
     K_TILE_SIZE: tl.constexpr,      # Bk
+    is_causal: tl.constexpr,
 ):
     '''
     Function to implement the tiled forward pass of FlashAttention-2 using Triton.
     One program computes one query tile of one batch element: it loads Q_i once, loops over all key/value tiles with the online-softmax update (Algorithm 1), and writes O_i and L_i. Launch with grid = (cdiv(N_QUERIES, Q_TILE_SIZE), batch_size).
-    Keys are not masked: N_KEYS must be a multiple of K_TILE_SIZE, otherwise the zero-padded keys of the last tile enter the softmax. Causal masking is not implemented yet.
+    Keys are not masked: N_KEYS must be a multiple of K_TILE_SIZE, otherwise the zero-padded keys of the last tile enter the softmax.
 
     Parameters
     ----------
@@ -64,6 +65,8 @@ def flash_fwd_kernel(
         Query rows per tile, B_q (at least 16).
     K_TILE_SIZE: tl.constexpr
         Key/value rows per tile, B_k (at least 16).
+    is_causal: tl.constexpr
+        Apply causal mask if True.
 
     '''
     # Program grid indices:
@@ -125,13 +128,17 @@ def flash_fwd_kernel(
     mi = tl.full((Q_TILE_SIZE,), float('-inf'), dtype=tl.float32)
 
     # Loop over key/value tiles:
-    for _ in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
+    for j in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
         # Load current key/value tiles:
         Kj = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option='zero')
         Vj = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option='zero')
 
         # Online softmax update:
         Sij = tl.dot( Qi, tl.trans(Kj) ) * scale    # (Q_TILE_SIZE, D) @ (D, K_TILE_SIZE) -> (Q_TILE_SIZE, K_TILE_SIZE)
+        if is_causal:                               # mask non-causal score contributions
+            k_q_inds = j * K_TILE_SIZE - query_tile_index * Q_TILE_SIZE + \
+                tl.arange(0, K_TILE_SIZE)[None, :] - tl.arange(0, Q_TILE_SIZE)[:, None]
+            Sij = tl.where(k_q_inds<=0, Sij, -1e6)  # (Q_TILE_SIZE, K_TILE_SIZE)
         mi0 = mi
         mi = tl.maximum(mi0, tl.max(Sij, axis=1))   # (Q_TILE_SIZE, )
         Pij = tl.exp( Sij - mi[:, None] )           # (Q_TILE_SIZE, K_TILE_SIZE)
@@ -168,7 +175,6 @@ class FlashAttention2Triton(torch.autograd.Function):
         # Error handling:
         if Nq % Bq > 0: raise ValueError(f"'Nq' not divisible by tile size 'Bq': Nq % Bq = {Nq % Bq}")
         if Nk % Bk > 0: raise ValueError(f"'Nk' not divisible by tile size 'Bk': Nk % Bk = {Nk % Bk}")
-        if is_causal: raise NotImplementedError("Causal attention unavailable; use 'is_causal=False'.")
 
         # Allocate the output tensors:
         O = torch.empty_like(Q)         # (B, Nq, d)
@@ -185,11 +191,13 @@ class FlashAttention2Triton(torch.autograd.Function):
             L.stride(0), L.stride(1),
             Nq, Nk,
             scale=1/d**0.5, D=d,
-            Q_TILE_SIZE=Bq, K_TILE_SIZE=Bk
+            Q_TILE_SIZE=Bq, K_TILE_SIZE=Bk,
+            is_causal=is_causal
         )
 
         # Save attributes:
         ctx.save_for_backward(L, Q, K, V, O)
+        ctx.is_causal = is_causal
         ctx.Bq, ctx.Bk = Bq, Bk
 
         return O
@@ -210,8 +218,15 @@ if __name__=='__main__':
     K = torch.randn((batch_size, Nk, d), requires_grad=True)
     V = torch.randn((batch_size, Nk, d), requires_grad=True)
 
+    # Non-causal:
     flash_attn = FlashAttention2Triton.apply
     O = flash_attn(Q, K, V, False, Bq, Bk)
-
     O_direct = torch.softmax(Q @ K.transpose(-2,-1) / d**0.5, dim=-1) @ V
+    torch.testing.assert_close(O, O_direct)
+
+    # Causal:
+    O = flash_attn(Q, K, V, True, Bq, Bk)
+    S = Q @ K.transpose(-2,-1)
+    S = torch.where(torch.arange(Nq)[:, None] >= torch.arange(Nk)[None, :], S, float('-inf'))
+    O_direct = torch.softmax(S / d**0.5, dim=-1) @ V
     torch.testing.assert_close(O, O_direct)
