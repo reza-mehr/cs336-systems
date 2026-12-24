@@ -241,12 +241,15 @@ def flash_bwd_dK_dV_kernel(
     key_tile_index = tl.program_id(0)
     batch_index = tl.program_id(1)
 
+    # Exclude contributions from top query tiles for causal attention (query tile index lower-bounded):
+    imin = key_tile_index * K_TILE_SIZE // Q_TILE_SIZE if is_causal else 0
+
     # Block pointers (see flash_fwd_kernel() for detailed documentation of arguments):
     Q_block_ptr = tl.make_block_ptr(
         Q_ptr + batch_index * stride_qb,
         shape=(N_QUERIES, D_HEAD),
         strides=(stride_qq, stride_qd),
-        offsets=(0, 0),
+        offsets=(imin * Q_TILE_SIZE, 0),
         block_shape=(Q_TILE_SIZE, D_HEAD),
         order=(1, 0),
         )
@@ -254,7 +257,7 @@ def flash_bwd_dK_dV_kernel(
         dO_ptr + batch_index * stride_dob,
         shape=(N_QUERIES, D_HEAD),
         strides=(stride_doq, stride_dod),
-        offsets=(0, 0),
+        offsets=(imin * Q_TILE_SIZE, 0),
         block_shape=(Q_TILE_SIZE, D_HEAD),
         order=(1, 0),
         )
@@ -278,7 +281,7 @@ def flash_bwd_dK_dV_kernel(
         L_ptr + batch_index * stride_lb,
         shape=(N_QUERIES,),
         strides=(stride_lq,),
-        offsets=(0,),
+        offsets=(imin * Q_TILE_SIZE,),
         block_shape=(Q_TILE_SIZE,),
         order=(0,),
         )
@@ -286,7 +289,7 @@ def flash_bwd_dK_dV_kernel(
         D_ptr + batch_index * stride_db,
         shape=(N_QUERIES,),
         strides=(stride_dq,),
-        offsets=(0,),
+        offsets=(imin * Q_TILE_SIZE,),
         block_shape=(Q_TILE_SIZE,),
         order=(0,),
         )
@@ -315,7 +318,7 @@ def flash_bwd_dK_dV_kernel(
     imax = tl.cdiv(N_QUERIES, Q_TILE_SIZE)          # Tq
 
     # Loop over query tiles:
-    for i in range(imax):
+    for i in range(imin, imax):
         # Load current tiles:
         Qi = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option='zero')     # (Q_TILE_SIZE, D)
         dOi = tl.load(dO_block_ptr, boundary_check=(0, 1), padding_option='zero')   # (Q_TILE_SIZE, D)
@@ -324,6 +327,10 @@ def flash_bwd_dK_dV_kernel(
 
         # Key/value derivative update:
         Sij = tl.dot( Qi, tl.trans(Kj) ) * scale    # (Q_TILE_SIZE, D) @ (D, K_TILE_SIZE) -> (Q_TILE_SIZE, K_TILE_SIZE)
+        if is_causal:                               # mask non-causal score contributions
+            k_q_inds = key_tile_index * K_TILE_SIZE - i * Q_TILE_SIZE + \
+                tl.arange(0, K_TILE_SIZE)[None, :] - tl.arange(0, Q_TILE_SIZE)[:, None]
+            Sij = tl.where(k_q_inds<=0, Sij, -1e6)  # (Q_TILE_SIZE, K_TILE_SIZE)
         Pij = tl.exp( Sij - Li[:, None] )           # (Q_TILE_SIZE, K_TILE_SIZE)
         dVj = tl.dot(tl.trans(Pij).to(dOi.dtype),
                      dOi, acc=dVj)                  # (K_TILE_SIZE, Q_TILE_SIZE) @ (Q_TILE_SIZE, D) -> (K_TILE_SIZE, D)
@@ -482,7 +489,10 @@ def flash_bwd_dQ_kernel(
     Li = tl.load(L_block_ptr, boundary_check=(0,), padding_option='zero')           # (Q_TILE_SIZE,)
     Di = tl.load(D_block_ptr, boundary_check=(0,), padding_option='zero')           # (Q_TILE_SIZE,)
     dQi = tl.zeros((Q_TILE_SIZE, D_HEAD), dtype=tl.float32)
-    jmax = tl.cdiv(N_KEYS, K_TILE_SIZE)          # Tk
+
+    # Exclude contributions from top right tiles to attention scores for causal attention:
+    jmax = tl.cdiv(N_KEYS, K_TILE_SIZE)             # Tk
+    if is_causal: jmax = tl.minimum( jmax, tl.cdiv( (query_tile_index + 1) * Q_TILE_SIZE, K_TILE_SIZE ) )
 
     # Loop over key/value tiles:
     for j in range(jmax):
@@ -492,6 +502,10 @@ def flash_bwd_dQ_kernel(
 
         # Query derivative update:
         Sij = tl.dot( Qi, tl.trans(Kj) ) * scale    # (Q_TILE_SIZE, D) @ (D, K_TILE_SIZE) -> (Q_TILE_SIZE, K_TILE_SIZE)
+        if is_causal:                               # mask non-causal score contributions
+            k_q_inds = j * K_TILE_SIZE - query_tile_index * Q_TILE_SIZE + \
+                tl.arange(0, K_TILE_SIZE)[None, :] - tl.arange(0, Q_TILE_SIZE)[:, None]
+            Sij = tl.where(k_q_inds<=0, Sij, -1e6)  # (Q_TILE_SIZE, K_TILE_SIZE)
         Pij = tl.exp( Sij - Li[:, None] )           # (Q_TILE_SIZE, K_TILE_SIZE)
         dPij = tl.dot(dOi, tl.trans(Vj))            # (Q_TILE_SIZE, D) @ (D, K_TILE_SIZE) -> (Q_TILE_SIZE, K_TILE_SIZE)
         dSij = Pij * (dPij - Di[:, None])           # (Q_TILE_SIZE, K_TILE_SIZE)
@@ -561,9 +575,6 @@ class FlashAttention2Triton(torch.autograd.Function):
         is_causal = ctx.is_causal
         Bq, Bk = ctx.Bq, ctx.Bk
 
-        # Error handling:
-        if is_causal: raise NotImplementedError("Causal backward unavailable!")
-
         # Initialization:
         B, Nq, d = Q.shape
         Nk = K.shape[1]
@@ -620,6 +631,8 @@ class FlashAttention2Triton(torch.autograd.Function):
 #%% Main call:
 
 if __name__=='__main__':
+
+    # Initialization:
     batch_size, d = 20, 128
     Nq, Bq, Nk, Bk = 32, 16, 32, 16                   # seq-lens
     Q = torch.randn((batch_size, Nq, d), requires_grad=True)
@@ -632,6 +645,7 @@ if __name__=='__main__':
     from cs336_systems.flash_attention2_pytorch import FlashAttention2Torch
     flash_attn_torch = FlashAttention2Torch.apply
 
+    # ---------------------------------- non-causal ---------------------------------- #
     # Non-causal forward pass:
     O = flash_attn(Q, K, V, False, Bq, Bk)
     O_torch = flash_attn_torch(Q, K, V, False, Bq, Bk)
@@ -642,13 +656,25 @@ if __name__=='__main__':
     # Non-causal backward pass:
     dQ, dK, dV = torch.autograd.grad(O, (Q, K, V), grad_outputs=dO)
     dQ_torch, dK_torch, dV_torch = torch.autograd.grad(O_torch, (Q, K, V), grad_outputs=dO)
+    dQ_direct, dK_direct, dV_direct = torch.autograd.grad(O_direct, (Q, K, V), grad_outputs=dO)
     torch.testing.assert_close(dQ, dQ_torch)
     torch.testing.assert_close(dK, dK_torch)
     torch.testing.assert_close(dV, dV_torch)
+    torch.testing.assert_close(dQ, dQ_direct)
+    torch.testing.assert_close(dK, dK_direct)
+    torch.testing.assert_close(dV, dV_direct)
 
+    # ------------------------------------- causal ----------------------------------- #
     # Causal forward pass:
     O = flash_attn(Q, K, V, True, Bq, Bk)
     S = Q @ K.transpose(-2,-1)
     S = torch.where(torch.arange(Nq)[:, None] >= torch.arange(Nk)[None, :], S, float('-inf'))
     O_direct = torch.softmax(S / d**0.5, dim=-1) @ V
     torch.testing.assert_close(O, O_direct)
+
+    # Causal backward pass:
+    dQ, dK, dV = torch.autograd.grad(O, (Q, K, V), grad_outputs=dO)
+    dQ_direct, dK_direct, dV_direct = torch.autograd.grad(O_direct, (Q, K, V), grad_outputs=dO)
+    torch.testing.assert_close(dQ, dQ_direct)
+    torch.testing.assert_close(dK, dK_direct)
+    torch.testing.assert_close(dV, dV_direct)
