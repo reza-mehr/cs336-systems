@@ -138,7 +138,6 @@ def flash_attn_backward(Q, O, dO, K, V, L):
 
     return dQ, dK, dV
 
-
 # Compile the backward function at module level:
 flash_attn_backward_compiled = torch.compile(flash_attn_backward)
 
@@ -243,17 +242,26 @@ class FlashAttention2Torch(torch.autograd.Function):
     def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16):
         O, L = flash_attn_forward(Q, K, V, is_causal, Bq, Bk)
         ctx.save_for_backward(L, Q, K, V, O)
+        ctx.is_causal = is_causal
         ctx.Bq, ctx.Bk = Bq, Bk
         return O
 
     @staticmethod
     def backward(ctx, dO):
+        # Attributes:
         L, Q, K, V, O = ctx.saved_tensors
+        is_causal = ctx.is_causal
+
+        # Error handling:
+        if is_causal: raise NotImplementedError("Causal backward unavailable!")
+
+        # Backward pass:
         if FlashAttention2Torch.tiled_backward:
             Bq, Bk = ctx.Bq, ctx.Bk
             dQ, dK, dV = flash_attn_backward_tiled(Q, O, dO, K, V, L, Bq, Bk)
         else:
             dQ, dK, dV = flash_attn_backward_compiled(Q, O, dO, K, V, L)
+
         return dQ, dK, dV, *[None]*3        # return None for non-tensor inputs in forward
 
 #%% Main call:
