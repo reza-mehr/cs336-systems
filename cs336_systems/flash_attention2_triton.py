@@ -527,11 +527,22 @@ def flash_bwd_dQ_kernel(
 class FlashAttention2Triton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16):
-        '''Function to implement the forward pass of FlashAttention-2.'''
+        '''
+        Function to implement the forward pass of FlashAttention-2.
+        Inputs Q, K, V whose layout can't be merged get copied using reshape.
 
+        '''
         # Initialization:
-        B, Nq, d = Q.shape
-        Nk = K.shape[1]
+        shq = Q.shape
+        Nk = K.shape[-2]
+        if len(shq) == 4:
+            Nb, Nh, Nq, d = shq
+            B = Nb * Nh
+            Q, K, V = Q.reshape([B, Nq, d]), K.reshape([B, Nk, d]), V.reshape([B, Nk, d])
+        elif len(shq) == 3:
+            B, Nq, d = shq
+            Nh = None
+        else: raise ValueError(f"Unsupported query tensor dimensions: {shq}")
         Tq = triton.cdiv(Nq, Bq)
         grid = (Tq, B)                  # tuple of ints, one per grid axis (up to 3)
 
@@ -561,7 +572,10 @@ class FlashAttention2Triton(torch.autograd.Function):
         # Save attributes:
         ctx.save_for_backward(L, Q, K, V, O)
         ctx.is_causal = is_causal
-        ctx.Bq, ctx.Bk = Bq, Bk
+        ctx.Bq, ctx.Bk, ctx.Nh = Bq, Bk, Nh
+
+        # Convert back to input shape if more than attention head:
+        if Nh is not None: O = O.view([Nb, Nh, Nq, d])
 
         return O
 
@@ -573,11 +587,12 @@ class FlashAttention2Triton(torch.autograd.Function):
         # Attributes:
         L, Q, K, V, O = ctx.saved_tensors
         is_causal = ctx.is_causal
-        Bq, Bk = ctx.Bq, ctx.Bk
+        Bq, Bk, Nh = ctx.Bq, ctx.Bk, ctx.Nh
 
         # Initialization:
         B, Nq, d = Q.shape
-        Nk = K.shape[1]
+        if Nh is not None: dO = dO.reshape([B, Nq, d])
+        Nk = K.shape[-2]
         Tq, Tk = triton.cdiv(Nq, Bq), triton.cdiv(Nk, Bk)
         grid_q = (Tq, B)                # tuple of ints, one per grid axis (up to 3)
         grid_k = (Tk, B)                # tuple of ints, one per grid axis (up to 3)
@@ -625,7 +640,55 @@ class FlashAttention2Triton(torch.autograd.Function):
             is_causal=is_causal
         )
 
+        # Convert back to input shape if more than attention head:
+        if Nh is not None:
+            dQ = dQ.view([-1, Nh, Nq, d])
+            dK, dV = dK.view([-1, Nh, Nk, d]), dV.view([-1, Nh, Nk, d])
+
         return dQ, dK, dV, *[None]*3        # return None for non-tensor inputs in forward
+
+
+def _test_attention_implementations(Nb, Nq, Nk, d, Nh=None, Bq=16, Bk=16, is_causal=False):
+    '''Function to construct random tensors and test the Triton implementation of FlashAttention2 against PyTorch and manual implementations.'''
+
+    print(f"Testing FlashAttention2 for Nh={Nh} and is_causal={is_causal} ...")
+
+    # Initialization:
+    shq = (Nb, Nq, d) if Nh is None else (Nb, Nh, Nq, d)
+    shk = (Nb, Nk, d) if Nh is None else (Nb, Nh, Nk, d)
+    Q = torch.randn(shq, requires_grad=True)
+    K = torch.randn(shk, requires_grad=True)
+    V = torch.randn(shk, requires_grad=True)
+    dO = torch.randn(shq)
+
+    # Triton forward and backward passes:
+    flash_attn = FlashAttention2Triton.apply
+    O = flash_attn(Q, K, V, is_causal, Bq, Bk)
+    dQ, dK, dV = torch.autograd.grad(O, (Q, K, V), grad_outputs=dO)
+
+    # PyTorch forward and backward passes:
+    if Nh is None and not is_causal:
+        from cs336_systems.flash_attention2_pytorch import FlashAttention2Torch
+        flash_attn_torch = FlashAttention2Torch.apply
+        O_torch = flash_attn_torch(Q, K, V, is_causal, Bq, Bk)
+        dQ_torch, dK_torch, dV_torch = torch.autograd.grad(O_torch, (Q, K, V), grad_outputs=dO)
+        torch.testing.assert_close(O, O_torch)
+        torch.testing.assert_close(dQ, dQ_torch)
+        torch.testing.assert_close(dK, dK_torch)
+        torch.testing.assert_close(dV, dV_torch)
+
+    # Manual forward and backward passes:
+    if not is_causal:
+        O_direct = torch.softmax(Q @ K.transpose(-2,-1) / d**0.5, dim=-1) @ V
+    else:
+        S = Q @ K.transpose(-2,-1)
+        S = torch.where(torch.arange(Nq)[:, None] >= torch.arange(Nk)[None, :], S, float('-inf'))
+        O_direct = torch.softmax(S / d**0.5, dim=-1) @ V
+    dQ_direct, dK_direct, dV_direct = torch.autograd.grad(O_direct, (Q, K, V), grad_outputs=dO)
+    torch.testing.assert_close(O, O_direct)
+    torch.testing.assert_close(dQ, dQ_direct)
+    torch.testing.assert_close(dK, dK_direct)
+    torch.testing.assert_close(dV, dV_direct)
 
 
 #%% Main call:
@@ -633,48 +696,10 @@ class FlashAttention2Triton(torch.autograd.Function):
 if __name__=='__main__':
 
     # Initialization:
-    batch_size, d = 20, 128
+    Nb, d = 20, 128
     Nq, Bq, Nk, Bk = 32, 16, 32, 16                   # seq-lens
-    Q = torch.randn((batch_size, Nq, d), requires_grad=True)
-    K = torch.randn((batch_size, Nk, d), requires_grad=True)
-    V = torch.randn((batch_size, Nk, d), requires_grad=True)
-    dO = torch.randn((batch_size, Nq, d))
 
-    # Functions:
-    flash_attn = FlashAttention2Triton.apply
-    from cs336_systems.flash_attention2_pytorch import FlashAttention2Torch
-    flash_attn_torch = FlashAttention2Torch.apply
-
-    # ---------------------------------- non-causal ---------------------------------- #
-    # Non-causal forward pass:
-    O = flash_attn(Q, K, V, False, Bq, Bk)
-    O_torch = flash_attn_torch(Q, K, V, False, Bq, Bk)
-    O_direct = torch.softmax(Q @ K.transpose(-2,-1) / d**0.5, dim=-1) @ V
-    torch.testing.assert_close(O, O_torch)
-    torch.testing.assert_close(O, O_direct)
-
-    # Non-causal backward pass:
-    dQ, dK, dV = torch.autograd.grad(O, (Q, K, V), grad_outputs=dO)
-    dQ_torch, dK_torch, dV_torch = torch.autograd.grad(O_torch, (Q, K, V), grad_outputs=dO)
-    dQ_direct, dK_direct, dV_direct = torch.autograd.grad(O_direct, (Q, K, V), grad_outputs=dO)
-    torch.testing.assert_close(dQ, dQ_torch)
-    torch.testing.assert_close(dK, dK_torch)
-    torch.testing.assert_close(dV, dV_torch)
-    torch.testing.assert_close(dQ, dQ_direct)
-    torch.testing.assert_close(dK, dK_direct)
-    torch.testing.assert_close(dV, dV_direct)
-
-    # ------------------------------------- causal ----------------------------------- #
-    # Causal forward pass:
-    O = flash_attn(Q, K, V, True, Bq, Bk)
-    S = Q @ K.transpose(-2,-1)
-    S = torch.where(torch.arange(Nq)[:, None] >= torch.arange(Nk)[None, :], S, float('-inf'))
-    O_direct = torch.softmax(S / d**0.5, dim=-1) @ V
-    torch.testing.assert_close(O, O_direct)
-
-    # Causal backward pass:
-    dQ, dK, dV = torch.autograd.grad(O, (Q, K, V), grad_outputs=dO)
-    dQ_direct, dK_direct, dV_direct = torch.autograd.grad(O_direct, (Q, K, V), grad_outputs=dO)
-    torch.testing.assert_close(dQ, dQ_direct)
-    torch.testing.assert_close(dK, dK_direct)
-    torch.testing.assert_close(dV, dV_direct)
+    # Cross reference forward and backward passes of FlashAttention2 with manual and torch implementations:
+    for Nh in [None, 10]:
+        for is_causal in [False, True]:
+            _test_attention_implementations(Nb, Nq, Nk, d, Nh, Bq, Bk, is_causal)
