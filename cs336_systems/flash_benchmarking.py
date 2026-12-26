@@ -17,21 +17,25 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention as sdpa
 
-from cs336_systems.flash_attention2_triton import FlashAttention2Triton
+from cs336_systems.flash_attention2_triton import (
+    FlashAttention2Triton, flash_fwd_kernel_tuned, flash_bwd_dK_dV_kernel_tuned, flash_bwd_dQ_kernel_tuned,
+)
 
 #%% Global variables:
 
 DTYPES = {'fp32': torch.float32, 'fp16': torch.float16, 'bf16': torch.bfloat16}
 
 _PASSES = ('fwd', 'bwd', 'fwd+bwd')
-
 _STATS = {'median': np.median, 'mean': np.mean}
 
 # PyTorch baselines: name -> (context manager factory, description):
 _TORCH_BASELINES = {
-    'optimal': (contextlib.nullcontext, 'PyTorch SDPA, backend chosen by the dispatcher (FlashAttention, cuDNN, memory-efficient, or math)'),
-    'math': (lambda: sdpa_kernel(SDPBackend.MATH), 'PyTorch SDPA pinned to the math backend (no FlashAttention; materializes the N x N scores)'),
+    'torch-optimal': (contextlib.nullcontext, 'PyTorch SDPA, backend chosen by the dispatcher (FlashAttention, cuDNN, memory-efficient, or math)'),
+    'torch-math': (lambda: sdpa_kernel(SDPBackend.MATH), 'PyTorch SDPA pinned to the math backend (no FlashAttention; materializes the N x N scores)'),
 }
+
+# Autotuned Triton kernels whose selected configs are recorded per row: label -> autotuner:
+_TUNED_KERNELS = {'fwd': flash_fwd_kernel_tuned, 'dK/dV': flash_bwd_dK_dV_kernel_tuned, 'dQ': flash_bwd_dQ_kernel_tuned}
 
 #%% Utilities:
 
@@ -92,7 +96,7 @@ def _do_bench_cpu(fn, grad_to_none=None, warmup=25, rep=100, return_mode='median
     return stat
 
 
-def do_bench_main(Nb, Nh, Nq, Nk, d, attn_fn, device, dtype, is_causal=True, warmup=25, rep=100, return_mode='median'):
+def _do_bench_main(Nb, Nh, Nq, Nk, d, attn_fn, device, dtype, is_causal=True, warmup=25, rep=100, return_mode='median'):
     '''
     Function to benchmark the forward and backward passes of an attention algorithm using Triton do_bench method.
 
@@ -178,7 +182,8 @@ def do_bench_main(Nb, Nh, Nq, Nk, d, attn_fn, device, dtype, is_causal=True, war
 
 def _run_sweep(cfg):
     '''
-    Function to benchmark the Triton implementation and every PyTorch baseline over the cartesian product of dtypes, head dims, and sequence lengths.
+    Function to benchmark the Triton implementations (fixed tiles, and autotuned if requested) and every PyTorch baseline over the cartesian product of dtypes, head dims, and sequence lengths.
+    Every implementation is measured once per (dtype, d, N), so all comparisons share the same measurements.
 
     Parameters
     ----------
@@ -188,13 +193,16 @@ def _run_sweep(cfg):
     Returns
     -------
     rows: list of dict
-        One row per (dtype, d, N) with keys 'dtype', 'd', 'N', 'triton', and one per baseline in _TORCH_BASELINES; each implementation maps to (fwd_ms, bwd_ms, both_ms).
+        One row per (dtype, d, N) with keys 'dtype', 'd', 'N', 'triton-fixed', ['triton-autotuned',] and one per baseline in _TORCH_BASELINES; each implementation maps to (fwd_ms, bwd_ms, both_ms).
+        Rows with a successful autotuned run also have 'best_config': {kernel label in _TUNED_KERNELS: selected config, formatted}.
 
     '''
     # Initialization:
-    attn_fn_triton = lambda Q, K, V, is_causal: FlashAttention2Triton.apply(Q, K, V, is_causal, cfg['Bq'], cfg['Bk'])
+    attn_fn_fixed = lambda Q, K, V, is_causal: FlashAttention2Triton.apply(Q, K, V, is_causal, cfg['Bq'], cfg['Bk'], False)
+    attn_fn_tuned = lambda Q, K, V, is_causal: FlashAttention2Triton.apply(Q, K, V, is_causal, cfg['Bq'], cfg['Bk'], True)
     attn_fn_torch = lambda Q, K, V, is_causal: sdpa(Q, K, V, attn_mask=None, is_causal=is_causal)
-    impls = {'triton': (attn_fn_triton, contextlib.nullcontext)}
+    impls = {'triton-fixed': (attn_fn_fixed, contextlib.nullcontext)}
+    if cfg['autotune']: impls['triton-autotuned'] = (attn_fn_tuned, contextlib.nullcontext)
     impls.update({name: (attn_fn_torch, ctx) for name, (ctx, _) in _TORCH_BASELINES.items()})
     all_oom = ('oom',) * len(_PASSES)
     skip = set()        # (impl, dtype, d) that ran out of memory at a smaller N: larger N only needs more memory
@@ -210,8 +218,11 @@ def _run_sweep(cfg):
                         row[name] = all_oom
                         continue
                     with ctx():
-                        row[name] = do_bench_main(cfg['Nb'], cfg['Nh'], N, N, d, attn_fn, cfg['device'], dtype, cfg['is_causal'], warmup=cfg['warmup'], rep=cfg['rep'], return_mode=cfg['return_mode'])
+                        row[name] = _do_bench_main(cfg['Nb'], cfg['Nh'], N, N, d, attn_fn, cfg['device'], dtype, cfg['is_causal'], warmup=cfg['warmup'], rep=cfg['rep'], return_mode=cfg['return_mode'])
                     if row[name] == all_oom: skip.add((name, dtype, d))
+                    # Configs selected by Triton auto-tune:
+                    if name == 'triton-autotuned' and isinstance(row[name][-1], tuple):
+                        row['best_config'] = {label: _fmt_config(kernel.best_config) for label, kernel in _TUNED_KERNELS.items()}
                 rows.append(row)
                 print(f"{dtype} d={d} N={N} (fwd+bwd ms): " + ', '.join(f"{name} {_fmt(row[name][-1])}" for name in impls))
 
@@ -225,31 +236,62 @@ def _fmt(x):
     return f'{x[0]:.3f} (n={x[1]})' if isinstance(x, tuple) else str(x)
 
 
-def _format_table(rows, baseline):
+def _fmt_config(config):
+    '''Function to format a Triton autotune config compactly as "BqxBk wW sS" (tile sizes, num_warps, num_stages).'''
+    return f"{config.kwargs['Q_TILE_SIZE']}x{config.kwargs['K_TILE_SIZE']} w{config.num_warps} s{config.num_stages}"
+
+
+def _format_table(rows, ours, theirs, labels=('triton', 'torch')):
     '''
-    Function to format the Triton vs. one PyTorch baseline comparison as a markdown table.
+    Function to format the comparison of two implementations as a markdown table.
 
     Parameters
     ----------
     rows: list of dict
         Output of _run_sweep().
-    baseline: str
-        Key of the PyTorch baseline in _TORCH_BASELINES.
+    ours, theirs: str
+        Implementation keys in the rows (e.g. 'triton-autotuned', 'torch-optimal'); speedup = theirs / ours.
+    labels: tuple of str, optional
+        Short column labels for (ours, theirs). The default is ('triton', 'torch').
 
     Returns
     -------
     table: str
-        Markdown table; speedup = baseline / Triton time for the combined forward and backward pass.
+        Markdown table; speedup = theirs / ours time for the combined forward and backward pass.
 
     '''
-    header = ['dtype', 'd', 'N'] + [f'{p} {impl}' for p in _PASSES for impl in ('triton', 'torch')] + ['speedup (torch/triton, fwd+bwd)']
+    header = ['dtype', 'd', 'N'] + [f'{p} {label}' for p in _PASSES for label in labels] + [f'speedup ({labels[1]}/{labels[0]}, fwd+bwd)']
     lines = ['| ' + ' | '.join(header) + ' |', '|' + '---|' * len(header)]
     for row in rows:
-        ours, theirs = row['triton'], row[baseline]
+        ours_ms, theirs_ms = row[ours], row[theirs]
         cells = [row['dtype'], str(row['d']), str(row['N'])]
-        for i in range(len(_PASSES)): cells += [_fmt(ours[i]), _fmt(theirs[i])]
-        both_valid = isinstance(ours[-1], tuple) and isinstance(theirs[-1], tuple)
-        cells.append(f'{theirs[-1][0] / ours[-1][0]:.2f}x' if both_valid else '-')
+        for i in range(len(_PASSES)): cells += [_fmt(ours_ms[i]), _fmt(theirs_ms[i])]
+        both_valid = isinstance(ours_ms[-1], tuple) and isinstance(theirs_ms[-1], tuple)
+        cells.append(f'{theirs_ms[-1][0] / ours_ms[-1][0]:.2f}x' if both_valid else '-')
+        lines.append('| ' + ' | '.join(cells) + ' |')
+    return '\n'.join(lines)
+
+
+def _format_config_table(rows):
+    '''
+    Function to format the autotuned configs selected per kernel as a markdown table, one row per (dtype, d, N).
+
+    Parameters
+    ----------
+    rows: list of dict
+        Output of _run_sweep(); rows without 'best_config' (failed or skipped autotuned runs) show '-'.
+
+    Returns
+    -------
+    table: str
+        Markdown table with one column per kernel in _TUNED_KERNELS; each cell as "BqxBk wW sS" (tile sizes, num_warps, num_stages).
+
+    '''
+    header = ['dtype', 'd', 'N'] + list(_TUNED_KERNELS)
+    lines = ['| ' + ' | '.join(header) + ' |', '|' + '---|' * len(header)]
+    for row in rows:
+        configs = row.get('best_config', {})
+        cells = [row['dtype'], str(row['d']), str(row['N'])] + [configs.get(label, '-') for label in _TUNED_KERNELS]
         lines.append('| ' + ' | '.join(cells) + ' |')
     return '\n'.join(lines)
 
@@ -263,13 +305,15 @@ def _provenance(cfg):
     except (OSError, subprocess.CalledProcessError):
         commit = 'unknown'
     device_name = torch.cuda.get_device_name() if cfg['device'] == 'cuda' else 'CPU (Triton interpreter; timings are not meaningful)'
+    triton_setup = f"Triton fixed tiles Bq={cfg['Bq']}, Bk={cfg['Bk']}"
+    if cfg['autotune']: triton_setup += '; autotuned configs per row in the selected-configs table (tuning time excluded from timings)'
     return [
         '# FlashAttention-2 benchmarks',
         '',
         f"- Date: {datetime.date.today().isoformat()}",
         f"- Device: {device_name}",
         f"- Versions: torch {torch.__version__}, triton {triton.__version__}; commit {commit}",
-        f"- Setup: batch {cfg['Nb']}, heads {cfg['Nh']}, causal {cfg['is_causal']}, Triton tiles Bq={cfg['Bq']}, Bk={cfg['Bk']}; training-mode forward (inputs require grad)",
+        f"- Setup: batch {cfg['Nb']}, heads {cfg['Nh']}, causal {cfg['is_causal']}, {triton_setup}; training-mode forward (inputs require grad)",
         f"- Timing: {cfg['return_mode']} in ms (n = timed iterations), warmup {cfg['warmup']} ms, rep {cfg['rep']} ms; 'oom' = out of memory",
     ]
 
@@ -283,7 +327,8 @@ if __name__ == '__main__':
     cfg = {
         'device': device,
         'Nb': 1, 'Nh': 1, 'is_causal': True,                                # per handout
-        'Bq': 16, 'Bk': 16,
+        'Bq': 16, 'Bk': 16,                                                 # fixed-tile Triton variant
+        'autotune': on_gpu,                                                 # autotuned Triton variant; needs a GPU driver
         'dtypes': ['bf16', 'fp32'] if on_gpu else ['fp32'],                 # per handout
         'd_heads': [16, 32, 64, 128] if on_gpu else [16, 32],               # per handout: powers of 2 from 16 to 128
         'seq_lens': [2**i for i in range(7, 17)] if on_gpu else [128, 256], # per handout: powers of 2 from 128 to 65536
@@ -294,12 +339,28 @@ if __name__ == '__main__':
     # Benchmark:
     rows = _run_sweep(cfg)
 
-    # Report: one table per PyTorch baseline, printed and saved:
+    # Comparisons: best Triton variant vs. each PyTorch baseline, plus the autotune ablation (autotuned vs. fixed tiles):
+    descriptions = {
+        'triton-fixed': f"Triton FlashAttention-2 (fixed tiles Bq={cfg['Bq']}, Bk={cfg['Bk']})",
+        'triton-autotuned': 'Triton FlashAttention-2 (autotuned)',
+    } | {name: description for name, (_, description) in _TORCH_BASELINES.items()}
+    triton_best = 'triton-autotuned' if cfg['autotune'] else 'triton-fixed'
+    comparisons = [(triton_best, baseline, ('triton', 'torch')) for baseline in _TORCH_BASELINES]
+    if cfg['autotune']: comparisons.append(('triton-autotuned', 'triton-fixed', ('autotuned', 'fixed')))
+
+    # Report: one table per comparison (plus the selected configs if autotuned), printed and saved:
     report = _provenance(cfg)
-    for baseline, (_, description) in _TORCH_BASELINES.items():
-        table = _format_table(rows, baseline)
-        print(f"\nTriton vs. {description}:\n{table}")
-        report += ['', f'## Triton FlashAttention-2 vs. {description}', '', table]
+    for ours, theirs, labels in comparisons:
+        title = f'{descriptions[ours]} vs. {descriptions[theirs]}'
+        table = _format_table(rows, ours, theirs, labels)
+        print(f"\n{title}:\n{table}")
+        report += ['', f'## {title}', '', table]
+    if cfg['autotune']:
+        title = 'Triton autotuned configs selected per kernel'
+        legend = 'Each cell: Bq x Bk tile sizes, num_warps (w), num_stages (s)'
+        table = _format_config_table(rows)
+        print(f"\n{title}\n{legend}\n{table}")
+        report += ['', f'## {title}', '', legend, '', table]
     out_path = Path(__file__).resolve().parents[1] / 'results' / f'flash_benchmarking_{device}.md'
     out_path.parent.mkdir(exist_ok=True)
     out_path.write_text('\n'.join(report) + '\n')
