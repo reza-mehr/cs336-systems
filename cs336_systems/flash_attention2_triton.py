@@ -8,6 +8,28 @@ import torch
 import triton
 import triton.language as tl
 
+#%% Global variables:
+
+# Triton autotune configs:
+_AUTOT_FWD_CONFIGS = [
+    triton.Config({'Q_TILE_SIZE': 16, 'K_TILE_SIZE': 16}, num_warps=2, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 32, 'K_TILE_SIZE': 32}, num_warps=2, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 64, 'K_TILE_SIZE': 64}, num_warps=4, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 128, 'K_TILE_SIZE': 128}, num_warps=4, num_stages=2),
+]
+_AUTOT_BWD_CONFIGS = [
+    triton.Config({'Q_TILE_SIZE': 16, 'K_TILE_SIZE': 16}, num_warps=4, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 32, 'K_TILE_SIZE': 32}, num_warps=4, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 64, 'K_TILE_SIZE': 32}, num_warps=4, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 32, 'K_TILE_SIZE': 64}, num_warps=4, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 64, 'K_TILE_SIZE': 64}, num_warps=8, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 128, 'K_TILE_SIZE': 64}, num_warps=8, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 64, 'K_TILE_SIZE': 128}, num_warps=8, num_stages=2),
+    triton.Config({'Q_TILE_SIZE': 128, 'K_TILE_SIZE': 128}, num_warps=8, num_stages=2),
+]
+_AUTOT_KEYS = ['N_QUERIES', 'N_KEYS', 'D_HEAD', 'is_causal']
+# autotuner appends dtype of every tensor argument to the key
+
 #%% Utility functions:
 
 @triton.jit
@@ -164,6 +186,10 @@ def flash_fwd_kernel(
     # Write attention output tile Oi and corresponding log-sum-exp values Li:
     tl.store(O_block_ptr, Oi, boundary_check=(0,))
     tl.store(L_block_ptr, Li, boundary_check=(0,))
+
+# Triton auto-tune decorator around forward pass kernel:
+flash_fwd_kernel_tuned = triton.autotune(configs=_AUTOT_FWD_CONFIGS, key=_AUTOT_KEYS)(flash_fwd_kernel)
+
 
 @triton.jit
 def flash_bwd_dK_dV_kernel(
@@ -526,13 +552,51 @@ def flash_bwd_dQ_kernel(
     # Write query derivative tiles:
     tl.store(dQ_block_ptr, dQi.to(Q_block_ptr.type.element_ty), boundary_check=(0,))
 
+# Triton auto-tune decorator around backward pass kernel:
+flash_bwd_dK_dV_kernel_tuned = triton.autotune(configs=_AUTOT_BWD_CONFIGS, key=_AUTOT_KEYS)(flash_bwd_dK_dV_kernel)
+flash_bwd_dQ_kernel_tuned = triton.autotune(configs=_AUTOT_BWD_CONFIGS, key=_AUTOT_KEYS)(flash_bwd_dQ_kernel)
+
 #%% Autograd function:
 
 class FlashAttention2Triton(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16):
-        '''Function to implement the forward pass of FlashAttention-2.'''
+    def forward(ctx, Q, K, V, is_causal=False, Bq=16, Bk=16, autotune=False):
+        '''
+        Function to implement the forward pass of FlashAttention-2.
+        Inputs may have any strides (no copies are made); 3D inputs are treated as a single head.
 
+        Parameters
+        ----------
+        ctx: torch.autograd.function.FunctionCtx
+            Context to save tensors and attributes for the backward pass.
+        Q: torch.Tensor
+            Queries, of shape (Nb, Nq, d) or (Nb, Nh, Nq, d).
+        K: torch.Tensor
+            Keys, of shape (Nb, Nk, d) or (Nb, Nh, Nk, d); same number of dimensions as Q.
+        V: torch.Tensor
+            Values, of shape (Nb, Nk, d) or (Nb, Nh, Nk, d); same number of dimensions as Q.
+        is_causal: bool, optional
+            Apply causal mask to the attention scores if True. The default is False.
+        Bq: int, optional
+            Query tile size. The default is 16. Ignored if autotune is True.
+        Bk: int, optional
+            Key/value tile size. The default is 16. Ignored if autotune is True.
+        autotune: bool, optional
+            If True, Triton autotunes tile sizes (and num_warps, num_stages) over _AUTOT_FWD_CONFIGS and _AUTOT_BWD_CONFIGS respectively, for the forward and two backward kernels separately, once per distinct value of _AUTOT_KEYS and input dtypes. The default is False.
+
+        Returns
+        -------
+        O: torch.Tensor
+            Attention output, same shape and dtype as Q.
+
+        Raises
+        ------
+        ValueError
+            If Q is not 3D or 4D, or K or V do not have the same number of dimensions as Q.
+        ValueError
+            If autotune is False, Nq or Nk is not divisible by Bq or Bk, respectively; if autotune is True, by 128 (the largest autotuned tile size).
+
+        '''
         # Initialization:
         shq = Q.shape
         no_head_dim = len(shq) == 3     # no head dimension
@@ -545,37 +609,44 @@ class FlashAttention2Triton(torch.autograd.Function):
         else:
             raise ValueError(f"Unsupported query tensor dimensions: {shq}")
         Nk = K.shape[-2]
-        Tq = triton.cdiv(Nq, Bq)
-        grid = (Tq, Nb, Nh)             # Triton grid of thread blocks, tuple of ints, one per grid axis (up to 3)
 
         # Error handling:
         if not K.dim() == Q.dim():
             raise ValueError(F"Keys have inconsistent dimensions with queries: {K.dim()} vs {Q.dim()}")
         if not V.dim() == Q.dim():
             raise ValueError(F"Values have inconsistent dimensions with queries: {V.dim()} vs {Q.dim()}")
-        if Nq % Bq > 0: raise ValueError(f"'Nq' not divisible by tile size 'Bq': Nq % Bq = {Nq % Bq}")
-        if Nk % Bk > 0: raise ValueError(f"'Nk' not divisible by tile size 'Bk': Nk % Bk = {Nk % Bk}")
+        if not autotune and Nq % Bq > 0: raise ValueError(f"'Nq' not divisible by tile size 'Bq': Nq % Bq = {Nq % Bq}")
+        if not autotune and Nk % Bk > 0: raise ValueError(f"'Nk' not divisible by tile size 'Bk': Nk % Bk = {Nk % Bk}")
+        if autotune and Nq % 128 > 0:
+            raise ValueError(f"'Nq' not divisible by 128 (largest autotuned tile): Nq % 128 = {Nq % 128}")
+        if autotune and Nk % 128 > 0:
+            raise ValueError(f"'Nk' not divisible by 128 (largest autotuned tile): Nk % 128 = {Nk % 128}")
+
+        # Kernel selection (autotuned kernel gets its tile sizes from the selected config, plain kernel from Bq, Bk):
+        grid = lambda META: (triton.cdiv(Nq, META['Q_TILE_SIZE']), Nb, Nh)      # Triton grid of thread blocks
+        fwd_kernel = flash_fwd_kernel_tuned if autotune else flash_fwd_kernel
+        kwargs = {} if autotune else {'Q_TILE_SIZE': Bq, 'K_TILE_SIZE': Bk}
 
         # Allocate the output tensors:
         O = torch.empty_like(Q)         # (Nb, Nh, Nq, d)
         L = torch.zeros((Nb, Nh, Nq), device=Q.device, dtype=torch.float32)
 
         # Compute the attention output (forward pass):
-        flash_fwd_kernel[grid](
+        fwd_kernel[grid](
             Q, K, V,
             O, L,
             *Q.stride(), *K.stride(), *V.stride(),
             *O.stride(), *L.stride(),
             Nq, Nk,
             scale=1/d**0.5, D_HEAD=d,
-            Q_TILE_SIZE=Bq, K_TILE_SIZE=Bk,
-            is_causal=is_causal
+            is_causal=is_causal,
+            **kwargs
         )
         if no_head_dim: L = L.view([Nb, Nq])        # not necessary, added to pass the course test
 
         # Save attributes:
         ctx.save_for_backward(L, Q, K, V, O)
-        ctx.no_head_dim, ctx.is_causal = no_head_dim, is_causal
+        ctx.autotune, ctx.no_head_dim, ctx.is_causal = autotune, no_head_dim, is_causal
         ctx.Bq, ctx.Bk = Bq, Bk
 
         # Convert back to input shape if no attention heads:
@@ -590,7 +661,7 @@ class FlashAttention2Triton(torch.autograd.Function):
 
         # Attributes:
         L, Q, K, V, O = ctx.saved_tensors
-        no_head_dim, is_causal = ctx.no_head_dim, ctx.is_causal
+        autotune, no_head_dim, is_causal = ctx.autotune, ctx.no_head_dim, ctx.is_causal
         Bq, Bk = ctx.Bq, ctx.Bk
 
         # Initialization:
@@ -599,9 +670,13 @@ class FlashAttention2Triton(torch.autograd.Function):
             dO = dO.unsqueeze(1)
             L = L.unsqueeze(1)
         Nk = K.shape[-2]
-        Tq, Tk = triton.cdiv(Nq, Bq), triton.cdiv(Nk, Bk)
-        grid_q = (Tq, Nb, Nh)           # Triton grid of thread blocks, tuple of ints, one per grid axis (up to 3)
-        grid_k = (Tk, Nb, Nh)           # Triton grid of thread blocks, tuple of ints, one per grid axis (up to 3)
+
+        # Kernel selection (autotuned kernel gets its tile sizes from the selected config, plain kernel from Bq, Bk):
+        grid_q = lambda META: (triton.cdiv(Nq, META['Q_TILE_SIZE']), Nb, Nh)        # Triton grid of thread blocks
+        grid_k = lambda META: (triton.cdiv(Nk, META['K_TILE_SIZE']), Nb, Nh)        # Triton grid of thread blocks
+        bwd_dK_dV_kernel = flash_bwd_dK_dV_kernel_tuned if autotune else flash_bwd_dK_dV_kernel
+        bwd_dQ_kernel = flash_bwd_dQ_kernel_tuned if autotune else flash_bwd_dQ_kernel
+        kwargs = {} if autotune else {'Q_TILE_SIZE': Bq, 'K_TILE_SIZE': Bk}
 
         # Allocate the derivative tensors:
         dQ = torch.empty_like(Q)        # (Nb, Nh, Nq, d)
@@ -612,27 +687,27 @@ class FlashAttention2Triton(torch.autograd.Function):
         D_rowsum = torch.sum(O * dO.to(torch.float32), dim=-1)  # sum((Nb, Nh, Nq, d) * (..., d), dim=-1) -> (Nb, Nh, Nq)
 
         # Compute the key/value derivatives:
-        flash_bwd_dK_dV_kernel[grid_k](
+        bwd_dK_dV_kernel[grid_k](
             Q, dO, K, V, L, D_rowsum,
             dK, dV,
             *Q.stride(), *dO.stride(), *K.stride(), *V.stride(), *L.stride(), *D_rowsum.stride(),
             *dK.stride(), *dV.stride(),
             Nq, Nk,
             scale=1/d**0.5, D_HEAD=d,
-            Q_TILE_SIZE=Bq, K_TILE_SIZE=Bk,
-            is_causal=is_causal
+            is_causal=is_causal,
+            **kwargs
         )
 
         # Compute the query derivatives:
-        flash_bwd_dQ_kernel[grid_q](
+        bwd_dQ_kernel[grid_q](
             Q, dO, K, V, L, D_rowsum,
             dQ,
             *Q.stride(), *dO.stride(), *K.stride(), *V.stride(), *L.stride(), *D_rowsum.stride(),
             *dQ.stride(),
             Nq, Nk,
             scale=1/d**0.5, D_HEAD=d,
-            Q_TILE_SIZE=Bq, K_TILE_SIZE=Bk,
-            is_causal=is_causal
+            is_causal=is_causal,
+            **kwargs
         )
 
         # Convert back to input shape if no attention heads:
@@ -640,4 +715,4 @@ class FlashAttention2Triton(torch.autograd.Function):
             dQ = dQ.view([Nb, Nq, d])
             dK, dV = dK.view([Nb, Nk, d]), dV.view([Nb, Nk, d])
 
-        return dQ, dK, dV, *[None]*3        # return None for non-tensor inputs in forward
+        return dQ, dK, dV, *[None]*4        # return None for non-tensor inputs in forward (is_causal, Bq, Bk, autotune)
